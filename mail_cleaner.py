@@ -322,9 +322,13 @@ def search_text_uids(conn: imaplib.IMAP4_SSL, field: str, term: str) -> list[str
 
 def collect_candidate_uids(conn: imaplib.IMAP4_SSL, request_delay: float) -> list[str]:
     terms = [
+        "noreply",
+        "noreply@steampowered.com",
         "steam",
         "steampowered",
+        "steamcommunity",
         "valve",
+        "valvesoftware",
         "jd",
         "360buy",
         "taobao",
