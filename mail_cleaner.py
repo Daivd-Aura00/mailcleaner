@@ -74,10 +74,16 @@ def contains_any(text: str, terms: list[str]) -> list[str]:
     return hits
 
 
+EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.IGNORECASE)
+
+
 def sender_parts(sender: str) -> tuple[str, str, str]:
     display_name, address = parseaddr(sender)
     display_name = decode_mime_text(display_name).strip()
     address = address.casefold().strip()
+    found_addresses = EMAIL_RE.findall(sender)
+    if found_addresses:
+        address = found_addresses[-1].casefold().strip()
     domain = address.rsplit("@", 1)[-1] if "@" in address else ""
     return display_name, address, domain
 
@@ -399,7 +405,7 @@ def fetch_header(conn: imaplib.IMAP4_SSL, uid: str) -> tuple[str, str]:
     return sender, subject
 
 
-def scan_mailbox(password: str, max_retries: int, request_delay: float, scan_limit: int) -> list[MailItem]:
+def scan_mailbox(password: str, max_retries: int, request_delay: float, scan_limit: int, debug_all: bool) -> list[MailItem]:
     conn = None
     items = []
     try:
@@ -418,6 +424,8 @@ def scan_mailbox(password: str, max_retries: int, request_delay: float, scan_lim
             uid = uids[index]
             try:
                 sender, subject = fetch_header(conn, uid)
+                if debug_all:
+                    print(f"[SCAN #{uid}] {sender} | {subject}")
                 delete_reasons, protect_reasons = evaluate_mail(sender, subject)
                 if delete_reasons:
                     item = MailItem(uid, FOLDER, sender, subject, delete_reasons, protect_reasons)
@@ -556,6 +564,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scan-limit", type=int, default=0, help="Also scan latest N headers. 0 means all headers. Default: 0.")
     parser.add_argument("--report", default=REPORT_FILE, help=f"CSV report path. Default: {REPORT_FILE}.")
     parser.add_argument("--no-details", action="store_true", help="Do not print expanded matched message details.")
+    parser.add_argument("--debug-all", action="store_true", help="Print every scanned message header for troubleshooting.")
     parser.add_argument("--self-test", action="store_true", help="Run local rule tests without connecting to mailbox.")
     return parser.parse_args()
 
@@ -619,7 +628,7 @@ def main() -> None:
     if not password:
         raise SystemExit("Authorization code is required.")
 
-    items = scan_mailbox(password, args.max_retries, args.request_delay, args.scan_limit)
+    items = scan_mailbox(password, args.max_retries, args.request_delay, args.scan_limit, args.debug_all)
     report_path = Path(args.report).resolve()
     write_report(items, report_path)
 
