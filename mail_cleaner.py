@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from email.header import decode_header
 from email.parser import BytesParser
 from email.policy import default
+from email.utils import parseaddr
 from pathlib import Path
 
 
@@ -73,8 +74,17 @@ def contains_any(text: str, terms: list[str]) -> list[str]:
     return hits
 
 
+def sender_parts(sender: str) -> tuple[str, str, str]:
+    display_name, address = parseaddr(sender)
+    display_name = decode_mime_text(display_name).strip()
+    address = address.casefold().strip()
+    domain = address.rsplit("@", 1)[-1] if "@" in address else ""
+    return display_name, address, domain
+
+
 def evaluate_mail(sender: str, subject: str) -> tuple[list[str], list[str]]:
-    combined = f"{sender} {subject}"
+    display_name, address, domain = sender_parts(sender)
+    combined = f"{sender} {display_name} {address} {domain} {subject}"
     delete_reasons = []
     protect_reasons = []
 
@@ -559,7 +569,19 @@ def run_self_test() -> None:
             "Steam/Valve",
         ),
         (
+            "Steam Team<noreply@steampowered.com>",
+            "Steam 上有新的登录操作",
+            "DELETE_CANDIDATE",
+            "Steam/Valve",
+        ),
+        (
             "京东JD.com <customer_service@jd.com>",
+            "您的京东订单【331285594196】电子发票已开具",
+            "SKIP_PROTECTED",
+            "京东",
+        ),
+        (
+            "京东JD.com<customer_service@jd.com>",
             "您的京东订单【331285594196】电子发票已开具",
             "SKIP_PROTECTED",
             "京东",
