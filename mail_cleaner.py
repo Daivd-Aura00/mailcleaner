@@ -467,6 +467,22 @@ def write_report(items: list[MailItem], report_path: Path) -> None:
             )
 
 
+def print_matched_items(items: list[MailItem]) -> None:
+    if not items:
+        print("Matched message details: none")
+        return
+    print("Matched message details:")
+    for index, item in enumerate(items, start=1):
+        print(f"{index}. [{item.action}] {item.folder} UID={item.uid}")
+        print(f"   From: {item.sender}")
+        print(f"   Subject: {item.subject}")
+        print(f"   Delete reasons: {' | '.join(item.delete_reasons)}")
+        if item.protect_reasons:
+            print(f"   Protect reasons: {' | '.join(item.protect_reasons)}")
+        else:
+            print("   Protect reasons: none")
+
+
 def delete_uids(password: str, items: list[MailItem], batch_size: int, max_retries: int) -> None:
     delete_items = [item for item in items if item.action == "DELETE_CANDIDATE"]
     if not delete_items:
@@ -529,6 +545,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--request-delay", type=float, default=0.2, help="Delay between header fetches. Default: 0.2 seconds.")
     parser.add_argument("--scan-limit", type=int, default=300, help="When search finds nothing, scan latest N headers. 0 means no limit. Default: 300.")
     parser.add_argument("--report", default=REPORT_FILE, help=f"CSV report path. Default: {REPORT_FILE}.")
+    parser.add_argument("--no-details", action="store_true", help="Do not print expanded matched message details.")
     parser.add_argument("--self-test", action="store_true", help="Run local rule tests without connecting to mailbox.")
     return parser.parse_args()
 
@@ -590,6 +607,8 @@ def main() -> None:
     print(f"DELETE_CANDIDATE: {delete_count}")
     print(f"SKIP_PROTECTED: {protected_count}")
     print(f"Report: {report_path}")
+    if not args.no_details:
+        print_matched_items(items)
 
     if args.delete:
         delete_uids(password, items, args.batch_size, args.max_retries)
