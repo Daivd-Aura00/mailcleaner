@@ -543,7 +543,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=5, help="Delete batch size. Default: 5.")
     parser.add_argument("--max-retries", type=int, default=3, help="Reconnect retries per message or batch. Default: 3.")
     parser.add_argument("--request-delay", type=float, default=0.2, help="Delay between header fetches. Default: 0.2 seconds.")
-    parser.add_argument("--scan-limit", type=int, default=300, help="When search finds nothing, scan latest N headers. 0 means no limit. Default: 300.")
+    parser.add_argument("--scan-limit", type=int, default=0, help="Also scan latest N headers. 0 means all headers. Default: 0.")
     parser.add_argument("--report", default=REPORT_FILE, help=f"CSV report path. Default: {REPORT_FILE}.")
     parser.add_argument("--no-details", action="store_true", help="Do not print expanded matched message details.")
     parser.add_argument("--self-test", action="store_true", help="Run local rule tests without connecting to mailbox.")
