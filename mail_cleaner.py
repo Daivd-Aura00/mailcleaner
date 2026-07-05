@@ -17,7 +17,7 @@ from pathlib import Path
 ACCOUNT = "zponline@163.com"
 IMAP_HOST = "imap.163.com"
 IMAP_PORT = 993
-FOLDER = "INBOX"
+DEFAULT_FOLDERS = ["ALL"]
 REPORT_FILE = "mail_clean_report.csv"
 DELETE_CONFIRM_TEXT = "DELETE"
 
@@ -102,10 +102,15 @@ def evaluate_mail(sender: str, subject: str) -> tuple[list[str], list[str]]:
             "valvesoftware.com",
             "Steam Team",
             "Steam",
+            "Steam 客服",
+            "Steam 账户",
             "Valve",
             "noreply@steampowered.com",
             "no-reply@steampowered.com",
             "support@steampowered.com",
+            "来自新电脑",
+            "新电脑的访问",
+            "令牌",
             "登录操作",
             "新的登录",
             "验证码",
@@ -313,9 +318,38 @@ def require_ok(status: str, data: list[bytes] | tuple | None, context: str) -> N
         raise MailError(f"{context} failed: {status} {data}")
 
 
-def select_folder(conn: imaplib.IMAP4_SSL, readonly: bool) -> None:
-    status, data = conn.select(FOLDER, readonly=readonly)
-    require_ok(status, data, f"select {FOLDER}")
+def parse_folder_name(raw_line: bytes) -> str:
+    line = raw_line.decode("utf-8", errors="replace")
+    quoted = re.findall(r'"((?:\\.|[^"])*)"', line)
+    if quoted:
+        return quoted[-1].replace(r"\"", '"').replace(r"\\", "\\")
+    return line.rsplit(" ", 1)[-1]
+
+
+def list_folders(conn: imaplib.IMAP4_SSL) -> list[str]:
+    status, data = conn.list()
+    require_ok(status, data, "list folders")
+    folders = []
+    for raw_line in data or []:
+        if isinstance(raw_line, bytes):
+            folder = parse_folder_name(raw_line)
+            if folder:
+                folders.append(folder)
+    if "INBOX" in folders:
+        folders.remove("INBOX")
+        folders.insert(0, "INBOX")
+    return folders
+
+
+def resolve_folders(conn: imaplib.IMAP4_SSL, requested: list[str]) -> list[str]:
+    if any(folder.casefold() == "all" for folder in requested):
+        return list_folders(conn)
+    return requested
+
+
+def select_folder(conn: imaplib.IMAP4_SSL, folder: str, readonly: bool) -> None:
+    status, data = conn.select(f'"{folder}"', readonly=readonly)
+    require_ok(status, data, f"select {folder}")
 
 
 def search_all_uids(conn: imaplib.IMAP4_SSL) -> list[str]:
@@ -391,7 +425,8 @@ def merge_uids(primary: list[str], extra: list[str]) -> list[str]:
 
 
 def fetch_header(conn: imaplib.IMAP4_SSL, uid: str) -> tuple[str, str]:
-    status, data = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+    header_fields = "(FROM SENDER REPLY-TO RETURN-PATH SUBJECT)"
+    status, data = conn.uid("FETCH", uid, f"(BODY.PEEK[HEADER.FIELDS {header_fields}])")
     require_ok(status, data, f"header fetch uid={uid}")
     raw_header = b""
     for part in data or []:
@@ -400,57 +435,78 @@ def fetch_header(conn: imaplib.IMAP4_SSL, uid: str) -> tuple[str, str]:
     if not raw_header:
         raise MailError(f"empty header uid={uid}")
     msg = BytesParser(policy=default).parsebytes(raw_header)
-    sender = decode_mime_text(msg.get("From"))
+    sender_parts_for_match = []
+    for name in ["From", "Sender", "Reply-To", "Return-Path"]:
+        value = decode_mime_text(msg.get(name))
+        if value:
+            sender_parts_for_match.append(f"{name}: {value}")
+    sender = " | ".join(sender_parts_for_match)
     subject = decode_mime_text(msg.get("Subject"))
     return sender, subject
 
 
-def scan_mailbox(password: str, max_retries: int, request_delay: float, scan_limit: int, debug_all: bool) -> list[MailItem]:
+def scan_mailbox(
+    password: str,
+    folders: list[str],
+    max_retries: int,
+    request_delay: float,
+    scan_limit: int,
+    debug_all: bool,
+) -> list[MailItem]:
     conn = None
     items = []
     try:
         conn = connect(password)
-        select_folder(conn, readonly=True)
-        search_uids = collect_candidate_uids(conn, request_delay)
-        recent_uids = latest_uids(search_all_uids(conn), scan_limit)
-        uids = merge_uids(search_uids, recent_uids)
-        print(f"Server-side candidate messages: {len(search_uids)}")
-        print(f"Latest header scan messages: {len(recent_uids)}")
-        print(f"Candidate messages in {FOLDER}: {len(uids)}")
-
-        index = 0
-        retries = 0
-        while index < len(uids):
-            uid = uids[index]
+        scan_folders = resolve_folders(conn, folders)
+        print(f"Folders to scan: {len(scan_folders)}")
+        for folder in scan_folders:
             try:
-                sender, subject = fetch_header(conn, uid)
-                if debug_all:
-                    print(f"[SCAN #{uid}] {sender} | {subject}")
-                delete_reasons, protect_reasons = evaluate_mail(sender, subject)
-                if delete_reasons:
-                    item = MailItem(uid, FOLDER, sender, subject, delete_reasons, protect_reasons)
-                    items.append(item)
-                    print(f"- [{item.action} #{uid}] {sender} | {subject}")
-                index += 1
-                retries = 0
-                if request_delay > 0:
-                    time.sleep(request_delay)
+                select_folder(conn, folder, readonly=True)
             except Exception as error:
-                if not is_transient_imap_error(error):
-                    print(f"Skip message uid={uid}: {error}")
-                    index += 1
-                    continue
-                retries += 1
-                if retries > max_retries:
-                    print(f"Skip message after retries uid={uid}: {error}")
+                print(f"Skip folder that cannot be selected: {folder} ({error})")
+                continue
+
+            search_uids = collect_candidate_uids(conn, request_delay)
+            recent_uids = latest_uids(search_all_uids(conn), scan_limit)
+            uids = merge_uids(search_uids, recent_uids)
+            print(f"Folder: {folder}")
+            print(f"  Server-side candidate messages: {len(search_uids)}")
+            print(f"  Header scan messages: {len(recent_uids)}")
+            print(f"  Candidate messages: {len(uids)}")
+
+            index = 0
+            retries = 0
+            while index < len(uids):
+                uid = uids[index]
+                try:
+                    sender, subject = fetch_header(conn, uid)
+                    if debug_all:
+                        print(f"[SCAN {folder} #{uid}] {sender} | {subject}")
+                    delete_reasons, protect_reasons = evaluate_mail(sender, subject)
+                    if delete_reasons:
+                        item = MailItem(uid, folder, sender, subject, delete_reasons, protect_reasons)
+                        items.append(item)
+                        print(f"- [{item.action} {folder} #{uid}] {sender} | {subject}")
                     index += 1
                     retries = 0
+                    if request_delay > 0:
+                        time.sleep(request_delay)
+                except Exception as error:
+                    if not is_transient_imap_error(error):
+                        print(f"Skip message {folder} uid={uid}: {error}")
+                        index += 1
+                        continue
+                    retries += 1
+                    if retries > max_retries:
+                        print(f"Skip message after retries {folder} uid={uid}: {error}")
+                        index += 1
+                        retries = 0
+                        conn = reconnect(conn, password)
+                        select_folder(conn, folder, readonly=True)
+                        continue
+                    print(f"Reconnect after fetch failed {folder} uid={uid}: {error}")
                     conn = reconnect(conn, password)
-                    select_folder(conn, readonly=True)
-                    continue
-                print(f"Reconnect after fetch failed uid={uid}: {error}")
-                conn = reconnect(conn, password)
-                select_folder(conn, readonly=True)
+                    select_folder(conn, folder, readonly=True)
         return items
     finally:
         close_quietly(conn)
@@ -517,39 +573,46 @@ def delete_uids(password: str, items: list[MailItem], batch_size: int, max_retri
     deleted = 0
     try:
         conn = connect(password)
-        select_folder(conn, readonly=False)
-        index = 0
-        retries = 0
-        while index < len(delete_items):
-            batch = delete_items[index : index + batch_size]
-            uid_set = ",".join(item.uid for item in batch)
-            try:
-                status, data = conn.uid("STORE", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
-                require_ok(status, data, f"mark deleted {uid_set}")
-                status, data = conn.expunge()
-                require_ok(status, data, f"expunge {uid_set}")
-                deleted += len(batch)
-                index += len(batch)
-                retries = 0
-                print(f"Deleted {deleted}/{len(delete_items)}")
-                time.sleep(1)
-            except Exception as error:
-                if not is_transient_imap_error(error):
-                    print(f"Skip delete batch {uid_set}: {error}")
+        folder_names = []
+        for item in delete_items:
+            if item.folder not in folder_names:
+                folder_names.append(item.folder)
+
+        for folder in folder_names:
+            folder_items = [item for item in delete_items if item.folder == folder]
+            select_folder(conn, folder, readonly=False)
+            index = 0
+            retries = 0
+            while index < len(folder_items):
+                batch = folder_items[index : index + batch_size]
+                uid_set = ",".join(item.uid for item in batch)
+                try:
+                    status, data = conn.uid("STORE", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+                    require_ok(status, data, f"mark deleted {folder} {uid_set}")
+                    status, data = conn.expunge()
+                    require_ok(status, data, f"expunge {folder} {uid_set}")
+                    deleted += len(batch)
                     index += len(batch)
                     retries = 0
-                    continue
-                retries += 1
-                if retries > max_retries:
-                    print(f"Skip delete batch after retries {uid_set}: {error}")
-                    index += len(batch)
-                    retries = 0
+                    print(f"Deleted {deleted}/{len(delete_items)}")
+                    time.sleep(1)
+                except Exception as error:
+                    if not is_transient_imap_error(error):
+                        print(f"Skip delete batch {folder} {uid_set}: {error}")
+                        index += len(batch)
+                        retries = 0
+                        continue
+                    retries += 1
+                    if retries > max_retries:
+                        print(f"Skip delete batch after retries {folder} {uid_set}: {error}")
+                        index += len(batch)
+                        retries = 0
+                        conn = reconnect(conn, password)
+                        select_folder(conn, folder, readonly=False)
+                        continue
+                    print(f"Reconnect after delete failed {folder} {uid_set}: {error}")
                     conn = reconnect(conn, password)
-                    select_folder(conn, readonly=False)
-                    continue
-                print(f"Reconnect after delete failed {uid_set}: {error}")
-                conn = reconnect(conn, password)
-                select_folder(conn, readonly=False)
+                    select_folder(conn, folder, readonly=False)
         print(f"Delete complete. Deleted messages: {deleted}")
     finally:
         close_quietly(conn)
@@ -562,6 +625,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-retries", type=int, default=3, help="Reconnect retries per message or batch. Default: 3.")
     parser.add_argument("--request-delay", type=float, default=0.2, help="Delay between header fetches. Default: 0.2 seconds.")
     parser.add_argument("--scan-limit", type=int, default=0, help="Also scan latest N headers. 0 means all headers. Default: 0.")
+    parser.add_argument("--folder", action="append", dest="folders", help='Folder to scan. Repeat for multiple folders. Default: ALL. Example: --folder INBOX')
     parser.add_argument("--report", default=REPORT_FILE, help=f"CSV report path. Default: {REPORT_FILE}.")
     parser.add_argument("--no-details", action="store_true", help="Do not print expanded matched message details.")
     parser.add_argument("--debug-all", action="store_true", help="Print every scanned message header for troubleshooting.")
@@ -580,6 +644,12 @@ def run_self_test() -> None:
         (
             "Steam Team<noreply@steampowered.com>",
             "Steam 上有新的登录操作",
+            "DELETE_CANDIDATE",
+            "Steam/Valve",
+        ),
+        (
+            "Steam 客服<noreply@steampowered.com>",
+            "您的 Steam 账户：来自新电脑的访问",
             "DELETE_CANDIDATE",
             "Steam/Valve",
         ),
@@ -610,7 +680,7 @@ def run_self_test() -> None:
     ]
     for sender, subject, expected_action, expected_reason in cases:
         delete_reasons, protect_reasons = evaluate_mail(sender, subject)
-        item = MailItem("1", FOLDER, sender, subject, delete_reasons, protect_reasons)
+        item = MailItem("1", "INBOX", sender, subject, delete_reasons, protect_reasons)
         assert item.action == expected_action, (sender, subject, item.action, expected_action)
         assert any(expected_reason in reason for reason in delete_reasons), (sender, subject, delete_reasons)
     print("Self-test OK.")
@@ -628,7 +698,8 @@ def main() -> None:
     if not password:
         raise SystemExit("Authorization code is required.")
 
-    items = scan_mailbox(password, args.max_retries, args.request_delay, args.scan_limit, args.debug_all)
+    folders = args.folders or DEFAULT_FOLDERS
+    items = scan_mailbox(password, folders, args.max_retries, args.request_delay, args.scan_limit, args.debug_all)
     report_path = Path(args.report).resolve()
     write_report(items, report_path)
 
