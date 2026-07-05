@@ -20,6 +20,13 @@ IMAP_PORT = 993
 DEFAULT_FOLDERS = ["ALL"]
 REPORT_FILE = "mail_clean_report.csv"
 DELETE_CONFIRM_TEXT = "DELETE"
+STEAM_PROBE_TERMS = [
+    "steam",
+    "steampowered.com",
+    "steamcommunity.com",
+    "valvesoftware.com",
+    "noreply@steampowered.com",
+]
 
 
 class MailError(Exception):
@@ -110,17 +117,13 @@ def evaluate_mail(sender: str, subject: str) -> tuple[list[str], list[str]]:
             "support@steampowered.com",
             "来自新电脑",
             "新电脑的访问",
-            "令牌",
             "登录操作",
             "新的登录",
-            "验证码",
             "特卖",
             "促销",
             "wishlist",
             "sale",
             "discount",
-            "login",
-            "security code",
         ],
     )
     if steam_hits:
@@ -395,7 +398,10 @@ def collect_candidate_uids(conn: imaplib.IMAP4_SSL, request_delay: float) -> lis
     uid_order = []
     seen = set()
     for term in terms:
-        for field in ["FROM", "SUBJECT"]:
+        fields = ["FROM", "SUBJECT"]
+        if term in STEAM_PROBE_TERMS:
+            fields.append("TEXT")
+        for field in fields:
             try:
                 for uid in search_text_uids(conn, field, term):
                     if uid not in seen:
@@ -455,6 +461,8 @@ def scan_mailbox(
 ) -> list[MailItem]:
     conn = None
     items = []
+    scanned_count = 0
+    steam_seen_in_scanned_headers = False
     try:
         conn = connect(password)
         scan_folders = resolve_folders(conn, folders)
@@ -480,6 +488,9 @@ def scan_mailbox(
                 uid = uids[index]
                 try:
                     sender, subject = fetch_header(conn, uid)
+                    scanned_count += 1
+                    if contains_any(f"{sender} {subject}", STEAM_PROBE_TERMS):
+                        steam_seen_in_scanned_headers = True
                     if debug_all:
                         print(f"[SCAN {folder} #{uid}] {sender} | {subject}")
                     delete_reasons, protect_reasons = evaluate_mail(sender, subject)
@@ -507,6 +518,11 @@ def scan_mailbox(
                     print(f"Reconnect after fetch failed {folder} uid={uid}: {error}")
                     conn = reconnect(conn, password)
                     select_folder(conn, folder, readonly=True)
+        steam_matched = any(any("Steam/Valve" in reason for reason in item.delete_reasons) for item in items)
+        if not steam_matched and not steam_seen_in_scanned_headers:
+            print("Steam diagnostic: no scanned IMAP headers contained Steam/steampowered.com.")
+            print("Steam diagnostic: if the Steam mail exists in 163 Web Mail, it is likely outside IMAP-exposed selectable folders.")
+        print(f"Scanned message headers: {scanned_count}")
         return items
     finally:
         close_quietly(conn)
@@ -677,9 +693,18 @@ def run_self_test() -> None:
             "DELETE_CANDIDATE",
             "淘宝/天猫",
         ),
+        (
+            "NanoCloud <nano@github.52iplc.com>",
+            "NanoCloud邮箱验证码",
+            "NO_MATCH",
+            "",
+        ),
     ]
     for sender, subject, expected_action, expected_reason in cases:
         delete_reasons, protect_reasons = evaluate_mail(sender, subject)
+        if expected_action == "NO_MATCH":
+            assert not delete_reasons, (sender, subject, delete_reasons)
+            continue
         item = MailItem("1", "INBOX", sender, subject, delete_reasons, protect_reasons)
         assert item.action == expected_action, (sender, subject, item.action, expected_action)
         assert any(expected_reason in reason for reason in delete_reasons), (sender, subject, delete_reasons)
